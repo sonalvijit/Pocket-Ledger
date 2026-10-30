@@ -9,8 +9,9 @@ import webbrowser
 from contextlib import closing
 from threading import Timer
 
-from flask import Flask, abort, flash, g, make_response, redirect, render_template, request, url_for
+from flask import Flask, abort, flash, g, make_response, redirect, render_template, request, send_file, url_for
 from PIL import Image, ImageDraw, ImageFont
+from werkzeug.utils import secure_filename
 
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
@@ -21,19 +22,26 @@ HOST = os.environ.get("LEDGER_HOST", "0.0.0.0")
 CATEGORIES = [
     "Vegetables", "Dairy products", "Fruits", "Meat & seafood", "Poultry products", "Bakery",
     "Groceries", "Snacks & junk food", "Dining out", "Beverages",
-    "Household supplies", "Personal care", "Clothing", "Healthcare",
-    "Transport", "Fuel", "Housing & rent", "Utilities & bills",
-    "Subscriptions", "Education", "Entertainment", "Travel", "Gifts & donations",
+    "Household supplies", "Personal care", "Clothing", "Footwear", "Healthcare", "Medicine",
+    "Transport", "Fuel", "Housing & rent", "Utilities & bills", "Electricity Bill", "Newspaper",
+    "Subscriptions", "Education", "Entertainment", "Travel", "Tobacco", "Gifts & donations",
     "Investment", "Fees & charges", "Taxes", "Other",
 ]
+CATEGORY_DESCRIPTIONS = {
+    "Healthcare": "Doctor visits, medical tests, dental care, and other health services.",
+    "Medicine": "Prescription or over-the-counter medicines and pharmacy purchases.",
+}
 SPENDERS = ["Maa", "Papa", "Sonal", "On hand cash"]
 QUANTITY_UNITS = ["g", "kg", "piece(s)", "pack(s)", "ml", "L", "set(s)", "item", "none"]
 MRP_UNITS = [unit for unit in QUANTITY_UNITS if unit != "none"]
 SPENDER_COLUMNS = {"Maa": "maa", "Papa": "papa", "Sonal": "sonal", "On hand cash": "on_hand_cash"}
+MAX_RECEIPT_BYTES = 10 * 1024 * 1024
+RECEIPT_TYPES = {".png": ("image/png", "PNG"), ".jpg": ("image/jpeg", "JPEG"), ".jpeg": ("image/jpeg", "JPEG"), ".pdf": ("application/pdf", "PDF")}
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-change-this-secret")
 app.config["DATABASE"] = DATABASE
+app.config["MAX_CONTENT_LENGTH"] = MAX_RECEIPT_BYTES + 1024 * 1024
 
 
 def get_db():
@@ -49,6 +57,7 @@ def close_db(_error=None):
     db = g.pop("db", None)
     if db is not None:
         db.close()
+
 
 
 def init_db():
@@ -82,6 +91,17 @@ def init_db():
                 savings_updated_at TEXT NOT NULL DEFAULT ''
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS budget_transfers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                month TEXT NOT NULL,
+                from_person TEXT NOT NULL,
+                to_person TEXT NOT NULL,
+                amount_rupees INTEGER NOT NULL CHECK (amount_rupees > 0),
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        """)
         budget_columns = {row[1] for row in db.execute("PRAGMA table_info(monthly_budgets)")}
         for column in ("maa_savings", "papa_savings", "sonal_savings", "on_hand_cash_savings"):
             if column not in budget_columns:
@@ -99,6 +119,12 @@ def init_db():
             db.execute("ALTER TABLE entries ADD COLUMN mrp_cents INTEGER CHECK (mrp_cents IS NULL OR mrp_cents >= 0)")
         if "mrp_unit" not in columns:
             db.execute("ALTER TABLE entries ADD COLUMN mrp_unit TEXT")
+        if "receipt_filename" not in columns:
+            db.execute("ALTER TABLE entries ADD COLUMN receipt_filename TEXT")
+        if "receipt_mime" not in columns:
+            db.execute("ALTER TABLE entries ADD COLUMN receipt_mime TEXT")
+        if "receipt_data" not in columns:
+            db.execute("ALTER TABLE entries ADD COLUMN receipt_data BLOB")
         db.commit()
 
 
@@ -144,6 +170,36 @@ def entry_form_values():
     if mrp_cents is None:
         mrp_unit = None
     return product, parse_amount(request.form.get("amount")), category, spent_by, quantity, quantity_unit, mrp_cents, mrp_unit
+
+
+def read_receipt_upload():
+    upload = request.files.get("receipt")
+    if upload is None or not upload.filename:
+        return None
+    filename = secure_filename(upload.filename)
+    extension = os.path.splitext(filename)[1].lower()
+    receipt_type = RECEIPT_TYPES.get(extension)
+    if not filename or receipt_type is None:
+        raise ValueError("Attach a PNG, JPG, or PDF receipt.")
+    data = upload.stream.read(MAX_RECEIPT_BYTES + 1)
+    if not data:
+        raise ValueError("The selected receipt file is empty.")
+    if len(data) > MAX_RECEIPT_BYTES:
+        raise ValueError("Receipt files must be 10 MB or smaller.")
+    mime_type, expected_format = receipt_type
+    if expected_format == "PDF":
+        if not data.startswith(b"%PDF-"):
+            raise ValueError("That file does not appear to be a valid PDF.")
+    else:
+        try:
+            with Image.open(BytesIO(data)) as image:
+                actual_format = image.format
+                image.verify()
+        except Exception as error:
+            raise ValueError("That image file could not be read. Choose a PNG or JPG image.") from error
+        if actual_format != expected_format:
+            raise ValueError(f"The selected file extension does not match its {actual_format or 'image'} content.")
+    return filename, mime_type, data
 
 
 @app.template_filter("money")
@@ -237,13 +293,31 @@ def index():
     for row in spent_rows:
         if row["spent_by"] in spent:
             spent[row["spent_by"]] = row["spent"]
+    history_rows = db.execute(
+        "SELECT product, category, quantity_unit, mrp_cents, mrp_unit FROM entries ORDER BY id DESC"
+    ).fetchall()
+    product_history = []
+    seen_products = set()
+    for row in history_rows:
+        product_key = row["product"].strip().casefold()
+        if product_key in seen_products:
+            continue
+        seen_products.add(product_key)
+        product_history.append(dict(row))
+        if len(product_history) >= 150:
+            break
     available = {name: allocated[name] * 100 - spent[name] - savings_targets[name] * 100 for name in SPENDERS}
     budget_total = sum(allocated.values())
     savings_total = sum(savings_targets.values())
     spent_total = sum(spent.values())
     available_total = budget_total * 100 - spent_total - savings_total * 100
+    recent_transfers = db.execute(
+        "SELECT * FROM budget_transfers WHERE month = ? ORDER BY created_at DESC, id DESC LIMIT 5",
+        (budget_month,),
+    ).fetchall()
     return render_template(
-        "index.html", entries=entries, categories=CATEGORIES, quantity_units=QUANTITY_UNITS, mrp_units=MRP_UNITS,
+        "index.html", entries=entries, categories=CATEGORIES, category_descriptions=CATEGORY_DESCRIPTIONS,
+        quantity_units=QUANTITY_UNITS, mrp_units=MRP_UNITS, product_history=product_history,
         selected_categories=selected_categories, spenders=SPENDERS, search=search,
         start_date=start_date, end_date=end_date, total=visible_total,
         count=len(entries), category_totals=category_totals,
@@ -260,6 +334,7 @@ def index():
         today_label=today.strftime("%A, %d %b"),
         yesterday_label=yesterday.strftime("%A, %d %b"),
         invoice_default_date=today.isoformat(),
+        recent_transfers=recent_transfers,
     )
 
 
@@ -281,15 +356,152 @@ def save_budget():
         flash("Enter a whole, non-negative rupee amount for each person.", "error")
         return redirect(url_for("index", budget_month=month))
     updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    get_db().execute(
-        "INSERT INTO monthly_budgets (month, maa, papa, sonal, on_hand_cash, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(month) DO UPDATE SET "
-        "maa = excluded.maa, papa = excluded.papa, sonal = excluded.sonal, "
-        "on_hand_cash = excluded.on_hand_cash, updated_at = excluded.updated_at",
-        (month, amounts["maa"], amounts["papa"], amounts["sonal"], amounts["on_hand_cash"], updated_at),
+    db = get_db()
+    operation = request.form.get("operation", "add")
+    if operation not in {"add", "replace"}:
+        flash("Choose whether to add to or replace the monthly amounts.", "error")
+        return redirect(url_for("index", budget_month=month))
+    current = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
+    if operation == "add":
+        for column, amount in amounts.items():
+            existing = current[column] if current else 0
+            if existing + amount > 999999999:
+                flash("The resulting monthly amount is too large. Enter a smaller addition.", "error")
+                return redirect(url_for("index", budget_month=month))
+        if current:
+            db.execute(
+                "UPDATE monthly_budgets SET maa = maa + ?, papa = papa + ?, sonal = sonal + ?, "
+                "on_hand_cash = on_hand_cash + ?, updated_at = ? WHERE month = ?",
+                (amounts["maa"], amounts["papa"], amounts["sonal"], amounts["on_hand_cash"], updated_at, month),
+            )
+        else:
+            db.execute(
+                "INSERT INTO monthly_budgets (month, maa, papa, sonal, on_hand_cash, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (month, amounts["maa"], amounts["papa"], amounts["sonal"], amounts["on_hand_cash"], updated_at),
+            )
+        message = "Amounts added to the existing monthly plan."
+    else:
+        db.execute(
+            "INSERT INTO monthly_budgets (month, maa, papa, sonal, on_hand_cash, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(month) DO UPDATE SET "
+            "maa = excluded.maa, papa = excluded.papa, sonal = excluded.sonal, "
+            "on_hand_cash = excluded.on_hand_cash, updated_at = excluded.updated_at",
+            (month, amounts["maa"], amounts["papa"], amounts["sonal"], amounts["on_hand_cash"], updated_at),
+        )
+        message = "Monthly amounts replaced. Balances include this month's recorded expenses."
+    db.commit()
+    flash(message, "success")
+    return redirect(url_for("index", budget_month=month))
+
+
+@app.post("/budgets/single")
+def save_single_budget_amount():
+    month = request.form.get("month", "")
+    person = request.form.get("person", "")
+    operation = request.form.get("operation", "")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        flash("Choose a valid month for the expenditure budget.", "error")
+        return redirect(url_for("index"))
+    column = SPENDER_COLUMNS.get(person)
+    if column is None or operation not in {"add", "replace"}:
+        flash("Choose a person and whether to add or replace their amount.", "error")
+        return redirect(url_for("index", budget_month=month))
+    try:
+        amount = int(request.form.get("amount", "").strip())
+        if amount < 0 or amount > 999999999:
+            raise ValueError
+    except (ValueError, AttributeError):
+        flash("Enter a whole, non-negative rupee amount under ₹1,000,000,000.", "error")
+        return redirect(url_for("index", budget_month=month))
+
+    db = get_db()
+    current = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
+    current_amount = current[column] if current else 0
+    if operation == "add" and current_amount + amount > 999999999:
+        flash("The resulting monthly amount is too large. Enter a smaller addition.", "error")
+        return redirect(url_for("index", budget_month=month))
+
+    updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    if current is None:
+        db.execute(
+            "INSERT INTO monthly_budgets (month, maa, papa, sonal, on_hand_cash, updated_at) "
+            "VALUES (?, 0, 0, 0, 0, ?)",
+            (month, updated_at),
+        )
+    expression = f"{column} + ?" if operation == "add" else "?"
+    db.execute(
+        f"UPDATE monthly_budgets SET {column} = {expression}, updated_at = ? WHERE month = ?",
+        (amount, updated_at, month),
     )
-    get_db().commit()
-    flash("Monthly expenditure amounts saved. Balances include this month's recorded expenses.", "success")
+    db.commit()
+    if operation == "add":
+        message = f"Added ₹{amount:,} to {person}’s monthly amount. Other people’s amounts were left unchanged."
+    else:
+        message = f"Set {person}’s monthly amount to ₹{amount:,}. Other people’s amounts were left unchanged."
+    flash(message, "success")
+    return redirect(url_for("index", budget_month=month))
+
+
+@app.post("/budget-transfers")
+def transfer_budget():
+    month = request.form.get("month", "")
+    source = request.form.get("from_person", "")
+    destination = request.form.get("to_person", "")
+    note = request.form.get("note", "").strip()[:120]
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        flash("Choose a valid month for this transfer.", "error")
+        return redirect(url_for("index"))
+    if source not in SPENDERS or destination not in SPENDERS:
+        flash("Choose both people from the list.", "error")
+        return redirect(url_for("index", budget_month=month))
+    if source == destination:
+        flash("Choose two different people for a transfer.", "error")
+        return redirect(url_for("index", budget_month=month))
+    try:
+        amount = int(request.form.get("amount", ""))
+        if amount <= 0 or amount > 999999999:
+            raise ValueError
+    except (TypeError, ValueError):
+        flash("Enter a whole rupee amount greater than zero.", "error")
+        return redirect(url_for("index", budget_month=month))
+
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        budget = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
+        if budget is None:
+            raise ValueError("Set the monthly amounts before transferring between people.")
+        source_column = SPENDER_COLUMNS[source]
+        destination_column = SPENDER_COLUMNS[destination]
+        spent_row = db.execute(
+            "SELECT COALESCE(SUM(amount_cents), 0) AS spent FROM entries "
+            "WHERE substr(created_at, 1, 7) = ? AND spent_by = ?",
+            (month, source),
+        ).fetchone()
+        savings_column = source_column + "_savings"
+        source_left = budget[source_column] * 100 - spent_row["spent"] - budget[savings_column] * 100
+        if amount * 100 > source_left:
+            raise ValueError(f"{source} only has ₹{max(source_left, 0) / 100:,.2f} left to transfer this month.")
+
+        updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        db.execute(
+            f"UPDATE monthly_budgets SET {source_column} = {source_column} - ?, "
+            f"{destination_column} = {destination_column} + ?, updated_at = ? WHERE month = ?",
+            (amount, amount, updated_at, month),
+        )
+        db.execute(
+            "INSERT INTO budget_transfers (month, from_person, to_person, amount_rupees, note, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (month, source, destination, amount, note, updated_at),
+        )
+        db.commit()
+    except ValueError as error:
+        db.rollback()
+        flash(str(error), "error")
+        return redirect(url_for("index", budget_month=month))
+
+    flash(f"Transferred ₹{amount:,} from {source} to {destination} for {month}.", "success")
     return redirect(url_for("index", budget_month=month))
 
 
@@ -541,18 +753,38 @@ def download_available_balance():
 def add_entry():
     try:
         product, amount_cents, category, spent_by, quantity, quantity_unit, mrp_cents, mrp_unit = entry_form_values()
+        receipt = read_receipt_upload()
     except ValueError as error:
         flash(str(error), "error")
         return redirect(url_for("index"))
     created_at = datetime.now().astimezone().isoformat(timespec="seconds")
     get_db().execute(
-        "INSERT INTO entries (product, quantity, quantity_unit, mrp_cents, mrp_unit, amount_cents, category, spent_by, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (product, quantity, quantity_unit, mrp_cents, mrp_unit, amount_cents, category, spent_by, created_at),
+        "INSERT INTO entries (product, quantity, quantity_unit, mrp_cents, mrp_unit, amount_cents, category, spent_by, created_at, "
+        "receipt_filename, receipt_mime, receipt_data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (product, quantity, quantity_unit, mrp_cents, mrp_unit, amount_cents, category, spent_by, created_at,
+         *(receipt if receipt else (None, None, None))),
     )
     get_db().commit()
     flash("Expense added to your ledger.", "success")
     return redirect(url_for("index"))
+
+
+@app.get("/entries/<int:entry_id>/receipt")
+def view_receipt(entry_id):
+    entry = get_db().execute(
+        "SELECT receipt_filename, receipt_mime, receipt_data FROM entries WHERE id = ?", (entry_id,)
+    ).fetchone()
+    if entry is None:
+        abort(404)
+    if not entry["receipt_data"]:
+        abort(404)
+    return send_file(
+        BytesIO(entry["receipt_data"]),
+        mimetype=entry["receipt_mime"],
+        as_attachment=False,
+        download_name=entry["receipt_filename"],
+        max_age=0,
+    )
 
 
 @app.route("/entries/<int:entry_id>/edit", methods=["GET", "POST"])
@@ -564,6 +796,7 @@ def edit_entry(entry_id):
     if request.method == "POST":
         try:
             product, amount_cents, category, spent_by, quantity, quantity_unit, mrp_cents, mrp_unit = entry_form_values()
+            receipt = read_receipt_upload()
         except ValueError as error:
             flash(str(error), "error")
         else:
@@ -572,10 +805,23 @@ def edit_entry(entry_id):
                 "category = ?, spent_by = ? WHERE id = ?",
                 (product, quantity, quantity_unit, mrp_cents, mrp_unit, amount_cents, category, spent_by, entry_id),
             )
+            if receipt:
+                db.execute(
+                    "UPDATE entries SET receipt_filename = ?, receipt_mime = ?, receipt_data = ? WHERE id = ?",
+                    (*receipt, entry_id),
+                )
+            elif request.form.get("remove_receipt") == "yes":
+                db.execute(
+                    "UPDATE entries SET receipt_filename = NULL, receipt_mime = NULL, receipt_data = NULL WHERE id = ?",
+                    (entry_id,),
+                )
             db.commit()
             flash("Expense updated.", "success")
             return redirect(url_for("index"))
-    return render_template("edit.html", entry=entry, categories=CATEGORIES, spenders=SPENDERS, quantity_units=QUANTITY_UNITS, mrp_units=MRP_UNITS)
+    return render_template(
+        "edit.html", entry=entry, categories=CATEGORIES, category_descriptions=CATEGORY_DESCRIPTIONS,
+        spenders=SPENDERS, quantity_units=QUANTITY_UNITS, mrp_units=MRP_UNITS,
+    )
 
 
 @app.post("/entries/<int:entry_id>/delete")
@@ -590,7 +836,8 @@ def delete_entry(entry_id):
 init_db()
 
 if __name__ == "__main__":
-    debug = os.environ.get("FLASK_DEBUG") == "1"
+    # Enable the reloader by default for convenient local development.
+    debug = os.environ.get("FLASK_DEBUG", "1") == "1"
     # Flask's debug reloader starts a second process; open the browser only there.
     if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         Timer(1, lambda: webbrowser.open_new(f"http://127.0.0.1:{PORT}")).start()

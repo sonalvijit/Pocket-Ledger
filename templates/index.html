@@ -16,8 +16,10 @@
     <details class="budget-expanded"><summary>View balances and manage amounts</summary>
       <div class="budget-people">{% for person in spenders %}<div class="budget-person"><div class="budget-person-line"><strong>{{ person }}</strong><span class="person-available {% if available[person] < 0 %}negative-balance{% endif %}">{{ available[person]|money }} left</span></div></div>{% endfor %}</div>
       <details class="budget-details"><summary>View planned and spent amounts</summary><div>{% for person in spenders %}<p><strong>{{ person }}</strong><span>{{ (allocated[person] * 100)|money }} planned · {{ spent[person]|money }} spent</span></p>{% endfor %}</div></details>
+      <details class="budget-transfer"><summary>Transfer money between people</summary><p class="transfer-hint">Moves this month’s unspent amount. The total monthly plan stays the same.</p><form method="post" action="{{ url_for('transfer_budget') }}" class="transfer-form"><input type="hidden" name="month" value="{{ budget_month }}"><label>FROM<select name="from_person" required>{% for person in spenders %}<option value="{{ person }}">{{ person }}</option>{% endfor %}</select></label><label>TO<select name="to_person" required>{% for person in spenders %}<option value="{{ person }}">{{ person }}</option>{% endfor %}</select></label><label class="transfer-amount">AMOUNT (₹)<input type="number" name="amount" min="1" step="1" placeholder="0" required></label><label class="transfer-note">NOTE · OPTIONAL<input type="text" name="note" maxlength="120" placeholder="e.g. Shared grocery money"></label><button class="button submit-button" type="submit">Transfer amount <span>↗</span></button></form></details>
+      <details class="transfer-history"><summary>Recent transfers</summary>{% if recent_transfers %}<div>{% for transfer in recent_transfers %}<p><span><strong>{{ transfer.from_person }}</strong> → <strong>{{ transfer.to_person }}</strong>{% if transfer.note %}<small>{{ transfer.note }}</small>{% endif %}</span><b>{{ (transfer.amount_rupees * 100)|money }}</b></p>{% endfor %}</div>{% else %}<p class="no-transfers">No transfers for {{ budget_month }} yet.</p>{% endif %}</details>
       {% if budget_updated_at %}<div class="budget-updated">Amounts last saved {{ budget_updated_at|replace('T', ' · ') }}</div>{% endif %}
-      <details class="budget-editor"><summary>Set monthly amounts</summary><form method="post" action="{{ url_for('save_budget') }}"><label class="budget-month-input">MONTH<input type="month" name="month" value="{{ budget_month }}" required></label>{% for person in spenders %}<label class="budget-input">{{ person }} <span>₹</span><input type="number" name="{{ spender_columns[person] }}" min="0" step="1" value="{{ allocated[person] }}" required></label>{% endfor %}<button class="button submit-button" type="submit">Save monthly amounts <span>↗</span></button></form></details>
+      <details class="budget-editor"><summary>Manage monthly amounts</summary><form method="post" action="{{ url_for('save_budget') }}" class="monthly-amount-form"><label class="budget-month-input">MONTH<input type="month" name="month" value="{{ budget_month }}" required></label><div class="amount-operation-label"><span class="amount-mode-heading">UPDATE METHOD</span><div class="amount-mode-switch" role="radiogroup" aria-label="Monthly amount update method"><label class="amount-mode-option selected"><input type="radio" name="operation" value="add" checked><span class="amount-mode-icon">＋</span><span class="amount-mode-copy"><strong>Add money</strong><small>Top up the current plan</small></span></label><label class="amount-mode-option"><input type="radio" name="operation" value="replace"><span class="amount-mode-icon">↻</span><span class="amount-mode-copy"><strong>Replace amounts</strong><small>Set a new full plan</small></span></label></div></div><p class="amount-operation-hint">Enter only the new money; it will be added to the current plan.</p>{% for person in spenders %}<label class="budget-input">{{ person }} <span>₹</span><input type="number" name="{{ spender_columns[person] }}" min="0" max="999999999" step="1" value="0" data-current="{{ allocated[person] }}" required></label>{% endfor %}<button class="button submit-button amount-submit" type="submit">Add to existing amounts <span>↗</span></button></form><details class="single-budget-editor"><summary>Change one person’s amount</summary><p class="single-budget-note">Update just one person’s plan. Everyone else stays unchanged.</p><form method="post" action="{{ url_for('save_single_budget_amount') }}" class="single-budget-form"><label class="budget-month-input">MONTH<input type="month" name="month" value="{{ budget_month }}" required></label><label class="budget-input single-person-field">PERSON<select name="person" required>{% for person in spenders %}<option value="{{ person }}">{{ person }}</option>{% endfor %}</select></label><div class="amount-operation-label single-operation-label"><span class="amount-mode-heading">UPDATE METHOD</span><div class="amount-mode-switch" role="radiogroup" aria-label="Single person amount update method"><label class="amount-mode-option selected"><input type="radio" name="operation" value="add" checked><span class="amount-mode-icon">＋</span><span class="amount-mode-copy"><strong>Add amount</strong><small>Top up this person’s plan</small></span></label><label class="amount-mode-option"><input type="radio" name="operation" value="replace"><span class="amount-mode-icon">↻</span><span class="amount-mode-copy"><strong>Replace amount</strong><small>Set a new full amount</small></span></label></div></div><p class="amount-operation-hint single-amount-hint">Enter money to add to this person’s current monthly amount.</p><label class="budget-input single-amount-field">AMOUNT <span>₹</span><input type="number" name="amount" min="0" max="999999999" step="1" placeholder="0" required></label><button class="button submit-button single-amount-submit" type="submit">Add amount <span>↗</span></button></form></details></details>
     </details>
   </article>
   <article class="summary-card savings-card"><div class="budget-heading"><div><div class="eyebrow">SAVING FOR NEXT MONTH</div><h3>Monthly Savings Target</h3></div><span class="savings-icon">↗</span></div>
@@ -47,9 +49,9 @@
   <div class="ledger-main">
     <div class="section-heading"><div><div class="eyebrow">THE PAPER TRAIL</div><h2>{% if selected_categories %}Filtered entries{% else %}Recent entries{% endif %}</h2></div></div>
     <div class="table-card">
-      <form method="get" action="{{ url_for('index') }}" class="search-filters">
-        <details class="category-picker" {% if selected_categories %}open{% endif %}><summary><span>Category</span><b>{% if selected_categories %}{{ selected_categories|length }} selected{% else %}All categories{% endif %}</b></summary><div class="category-options">{% for cat in categories %}<label><input type="checkbox" name="category" value="{{ cat }}" {% if cat in selected_categories %}checked{% endif %}><span>{{ cat }}</span></label>{% endfor %}</div></details>
-        <label class="search-field"><span>⌕</span><input type="search" name="q" value="{{ search }}" placeholder="Search products…" aria-label="Search products"></label>
+      <form method="get" action="{{ url_for('index') }}" class="search-filters" autocomplete="off">
+        <details class="category-picker" {% if selected_categories %}open{% endif %}><summary><span>Category</span><b>{% if selected_categories %}{{ selected_categories|length }} selected{% else %}All categories{% endif %}</b></summary><div class="category-options">{% for cat in categories %}<label><input type="checkbox" name="category" value="{{ cat }}" {% if cat in selected_categories %}checked{% endif %}><span class="category-option-copy"><span>{{ cat }}</span>{% if category_descriptions.get(cat) %}<small>{{ category_descriptions[cat] }}</small>{% endif %}</span></label>{% endfor %}</div></details>
+        <div class="search-field"><span aria-hidden="true">⌕</span><div class="search-autocomplete"><input id="product-search" type="search" name="q" value="{{ search }}" placeholder="Search products…" aria-label="Search products" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-product-suggestions"><div class="product-suggestions search-product-suggestions" id="search-product-suggestions" role="listbox" hidden></div></div></div>
         <label class="date-field"><span>From</span><input type="date" name="start_date" value="{{ start_date }}" aria-label="Start date"></label>
         <label class="date-field"><span>To</span><input type="date" name="end_date" value="{{ end_date }}" aria-label="End date"></label>
         <button type="submit" class="filter-button">Apply</button>
@@ -58,15 +60,235 @@
       </form>
       {% if entries %}
       <div class="table-scroll"><table><thead><tr><th>ITEM</th><th>QUANTITY</th><th>MRP RATE</th><th>CATEGORY</th><th>SPENT BY</th><th>DATE &amp; TIME ADDED</th><th class="amount-col">AMOUNT PAID</th><th></th></tr></thead><tbody>
-      {% for entry in entries %}<tr><td data-label="Product"><div class="product-cell"><span class="product-mark mark-{{ loop.index0 % 6 }}">{{ entry.product[:1]|upper }}</span><span class="product-name">{{ entry.product }}</span></div></td><td data-label="Quantity" class="quantity-cell">{% if entry.quantity_unit == 'none' %}—{% else %}{{ '%g'|format(entry.quantity) }} {{ entry.quantity_unit }}{% endif %}</td><td data-label="MRP rate" class="amount-cell">{% if entry.mrp_cents is not none %}{{ entry.mrp_cents|money }} / {{ entry.mrp_unit or 'unit not set' }}{% else %}—{% endif %}</td><td data-label="Category"><span class="category-pill pill-{{ categories.index(entry.category) % 8 }}">{{ entry.category }}</span></td><td data-label="Spent by" class="spent-by-cell">{{ entry.spent_by }}</td><td data-label="Date added" class="date-cell">{{ entry.created_at|replace('T', ' · ') }}</td><td data-label="Amount paid" class="amount-cell">{{ entry.amount_cents|money }}</td><td data-label="Actions" class="actions"><a href="{{ url_for('edit_entry', entry_id=entry.id) }}" aria-label="Edit {{ entry.product }}">Edit</a><form method="post" action="{{ url_for('delete_entry', entry_id=entry.id) }}" onsubmit="return confirm('Delete this expense?')"><button aria-label="Delete {{ entry.product }}">×</button></form></td></tr>{% endfor %}
+      {% for entry in entries %}<tr><td data-label="Product"><div class="product-cell"><span class="product-mark mark-{{ loop.index0 % 6 }}">{{ entry.product[:1]|upper }}</span><span class="product-name">{{ entry.product }}</span></div></td><td data-label="Quantity" class="quantity-cell">{% if entry.quantity_unit == 'none' %}—{% else %}{{ '%g'|format(entry.quantity) }} {{ entry.quantity_unit }}{% endif %}</td><td data-label="MRP rate" class="amount-cell">{% if entry.mrp_cents is not none %}{{ entry.mrp_cents|money }} / {{ entry.mrp_unit or 'unit not set' }}{% else %}—{% endif %}</td><td data-label="Category"><span class="category-pill pill-{{ categories.index(entry.category) % 8 }}">{{ entry.category }}</span></td><td data-label="Spent by" class="spent-by-cell">{{ entry.spent_by }}</td><td data-label="Date added" class="date-cell">{{ entry.created_at|replace('T', ' · ') }}</td><td data-label="Amount paid" class="amount-cell">{{ entry.amount_cents|money }}</td><td data-label="Actions" class="actions"><a href="{{ url_for('edit_entry', entry_id=entry.id) }}" aria-label="Edit {{ entry.product }}">Edit</a>{% if entry.receipt_filename %}<button class="receipt-view-button" type="button" data-receipt-url="{{ url_for('view_receipt', entry_id=entry.id) }}" data-receipt-mime="{{ entry.receipt_mime }}" aria-label="View receipt for {{ entry.product }}">Receipt</button>{% endif %}<form method="post" action="{{ url_for('delete_entry', entry_id=entry.id) }}" onsubmit="return confirm('Delete this expense?')"><button aria-label="Delete {{ entry.product }}">×</button></form></td></tr>{% endfor %}
       </tbody></table></div><div class="table-bottom"><span>Showing {{ entries|length }} entr{% if entries|length == 1 %}y{% else %}ies{% endif %}{% if selected_categories %} across {{ selected_categories|length }} categor{% if selected_categories|length == 1 %}y{% else %}ies{% endif %}{% endif %}</span><strong>Visible total <b>{{ visible_total|money }}</b></strong></div>
       {% else %}<div class="empty-state"><span class="empty-icon">✳</span><h3>Your ledger starts here</h3><p>Add your first expense and it’ll show up right here, with its date and time.</p><a class="button button-small" href="#add-expense">Add your first entry</a></div>{% endif %}
     </div>
   </div>
   <aside class="right-column">
     <section class="add-card" id="add-expense"><div class="add-card-head"><div><div class="eyebrow light-eyebrow">A MOMENT TO NOTE</div><h3>Add an expense</h3></div><span class="add-plus">＋</span></div><p class="add-description">A quick note now makes looking back easier later.</p>
-      <form method="post" action="{{ url_for('add_entry') }}" class="expense-form"><label for="product">WHAT WAS IT?</label><input id="product" name="product" type="text" maxlength="120" placeholder="e.g. Market vegetables" required><div class="form-row"><div class="form-field"><label for="amount">AMOUNT PAID (₹)</label><input id="amount" name="amount" type="number" min="0" step="0.01" placeholder="0.00" required></div><div class="form-field"><label for="category">CATEGORY</label><select id="category" name="category" required><option value="" disabled selected>Choose one</option>{% for cat in categories %}<option value="{{ cat }}">{{ cat }}</option>{% endfor %}</select></div></div><div class="form-row quantity-row"><div class="form-field"><label for="quantity">QUANTITY</label><input id="quantity" name="quantity" type="number" min="0.001" max="999999999" step="0.001" value="1" required></div><div class="form-field"><label for="quantity_unit">UNIT</label><select id="quantity_unit" name="quantity_unit" required><option value="" disabled selected>Choose unit</option>{% for unit in quantity_units %}<option value="{{ unit }}">{% if unit == 'none' %}None (not applicable){% else %}{{ unit }}{% endif %}</option>{% endfor %}</select></div></div><div class="form-row mrp-row"><div class="form-field"><label for="mrp">MRP RATE (₹) · OPTIONAL</label><input id="mrp" name="mrp" type="number" min="0" step="0.01" placeholder="e.g. 120.00"></div><div class="form-field"><label for="mrp_unit">MRP IS PER</label><select id="mrp_unit" name="mrp_unit"><option value="">Choose rate unit</option>{% for unit in mrp_units %}<option value="{{ unit }}">{{ unit }}</option>{% endfor %}</select></div></div><div class="form-field spender-field"><label for="spent_by">SPENT BY</label><select id="spent_by" name="spent_by" required><option value="" disabled selected>Choose who paid</option>{% for spender in spenders %}<option value="{{ spender }}">{{ spender }}</option>{% endfor %}</select></div><div class="date-hint"><span>◷</span> Date and time are saved automatically</div><button class="button submit-button" type="submit">Save expense <span>↗</span></button></form>
+      <form method="post" action="{{ url_for('add_entry') }}" class="expense-form" enctype="multipart/form-data"><label for="product">WHAT WAS IT?</label><div class="product-autocomplete"><input id="product" name="product" type="text" maxlength="120" placeholder="e.g. Market vegetables" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="product-suggestions" required><div class="product-suggestions" id="product-suggestions" role="listbox" hidden></div></div><div class="form-row"><div class="form-field"><label for="amount">AMOUNT PAID (₹)</label><input id="amount" name="amount" type="number" min="0" step="0.01" placeholder="0.00" required></div><div class="form-field"><label for="category">CATEGORY</label><select id="category" name="category" required><option value="" disabled selected>Choose one</option>{% for cat in categories %}<option value="{{ cat }}" data-description="{{ category_descriptions.get(cat, '') }}">{{ cat }}</option>{% endfor %}</select><small class="category-description" aria-live="polite"></small></div></div><div class="form-row quantity-row"><div class="form-field"><label for="quantity">QUANTITY</label><input id="quantity" name="quantity" type="number" min="0.001" max="999999999" step="0.001" value="1" required></div><div class="form-field"><label for="quantity_unit">UNIT</label><select id="quantity_unit" name="quantity_unit" required><option value="" disabled selected>Choose unit</option>{% for unit in quantity_units %}<option value="{{ unit }}">{% if unit == 'none' %}None (not applicable){% else %}{{ unit }}{% endif %}</option>{% endfor %}</select></div></div><div class="form-row mrp-row"><div class="form-field"><label for="mrp">MRP RATE (₹) · OPTIONAL</label><input id="mrp" name="mrp" type="number" min="0" step="0.01" placeholder="e.g. 120.00"></div><div class="form-field"><label for="mrp_unit">MRP IS PER</label><select id="mrp_unit" name="mrp_unit"><option value="">Choose rate unit</option>{% for unit in mrp_units %}<option value="{{ unit }}">{{ unit }}</option>{% endfor %}</select></div></div><div class="form-field spender-field"><label for="spent_by">SPENT BY</label><select id="spent_by" name="spent_by" required><option value="" disabled selected>Choose who paid</option>{% for spender in spenders %}<option value="{{ spender }}">{{ spender }}</option>{% endfor %}</select></div><div class="date-hint"><span>◷</span> Date and time are saved automatically</div><label class="receipt-upload" for="receipt-upload"><span class="receipt-upload-icon">▧</span><span class="receipt-upload-copy"><strong>Attach a receipt</strong><small>Optional · JPG, PNG or PDF · up to 10 MB</small></span><input id="receipt-upload" name="receipt" type="file" accept=".jpg,.jpeg,.png,.pdf,application/pdf,image/jpeg,image/png"></label><div class="receipt-selected" id="receipt-selected" aria-live="polite"></div><button class="button submit-button" type="submit">Save expense <span>↗</span></button></form>
     </section>
   </aside>
 </section>
+<script>
+  (() => {
+    const productHistory = {{ product_history|tojson }};
+    const productInput = document.getElementById("product");
+    const suggestionList = document.getElementById("product-suggestions");
+    if (productInput && suggestionList && productHistory.length) {
+      const categorySelect = document.getElementById("category");
+      const unitSelect = document.getElementById("quantity_unit");
+      const mrpInput = document.getElementById("mrp");
+      const mrpUnitSelect = document.getElementById("mrp_unit");
+      let activeSuggestion = -1;
+      let visibleSuggestions = [];
+      const closeSuggestions = () => {
+        suggestionList.hidden = true;
+        productInput.setAttribute("aria-expanded", "false");
+        productInput.removeAttribute("aria-activedescendant");
+        activeSuggestion = -1;
+      };
+      const chooseSuggestion = (entry) => {
+        productInput.value = entry.product;
+        categorySelect.value = entry.category;
+        categorySelect.dispatchEvent(new Event("change", { bubbles: true }));
+        unitSelect.value = entry.quantity_unit;
+        unitSelect.dispatchEvent(new Event("change", { bubbles: true }));
+        mrpInput.value = entry.mrp_cents == null ? "" : (entry.mrp_cents / 100).toFixed(2);
+        mrpUnitSelect.value = entry.mrp_unit || "";
+        mrpUnitSelect.dispatchEvent(new Event("change", { bubbles: true }));
+        closeSuggestions();
+        productInput.focus();
+      };
+      const setActiveSuggestion = (index) => {
+        activeSuggestion = Math.max(0, Math.min(index, visibleSuggestions.length - 1));
+        [...suggestionList.children].forEach((button, itemIndex) => {
+          button.classList.toggle("active", itemIndex === activeSuggestion);
+          button.setAttribute("aria-selected", itemIndex === activeSuggestion ? "true" : "false");
+        });
+        const active = suggestionList.children[activeSuggestion];
+        if (active) {
+          productInput.setAttribute("aria-activedescendant", active.id);
+          active.scrollIntoView({ block: "nearest" });
+        }
+      };
+      const showSuggestions = () => {
+        const query = productInput.value.trim().toLocaleLowerCase();
+        suggestionList.replaceChildren();
+        if (!query) {
+          closeSuggestions();
+          return;
+        }
+        visibleSuggestions = productHistory.filter((entry) => entry.product.toLocaleLowerCase().includes(query)).slice(0, 7);
+        if (!visibleSuggestions.length) {
+          closeSuggestions();
+          return;
+        }
+        visibleSuggestions.forEach((entry, index) => {
+          const option = document.createElement("button");
+          option.type = "button";
+          option.id = `product-suggestion-${index}`;
+          option.className = "product-suggestion";
+          option.setAttribute("role", "option");
+          option.setAttribute("aria-selected", "false");
+          const name = document.createElement("strong");
+          name.textContent = entry.product;
+          const detail = document.createElement("small");
+          detail.textContent = `${entry.category}${entry.mrp_cents == null ? "" : ` · ₹${(entry.mrp_cents / 100).toFixed(2)} / ${entry.mrp_unit || "unit"}`}`;
+          option.append(name, detail);
+          option.addEventListener("mousedown", (event) => event.preventDefault());
+          option.addEventListener("click", () => chooseSuggestion(entry));
+          suggestionList.append(option);
+        });
+        suggestionList.hidden = false;
+        productInput.setAttribute("aria-expanded", "true");
+        activeSuggestion = -1;
+      };
+      productInput.addEventListener("input", showSuggestions);
+      productInput.addEventListener("focus", showSuggestions);
+      productInput.addEventListener("keydown", (event) => {
+        if (suggestionList.hidden) return;
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setActiveSuggestion(activeSuggestion + 1);
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setActiveSuggestion(activeSuggestion <= 0 ? visibleSuggestions.length - 1 : activeSuggestion - 1);
+        } else if (event.key === "Enter" && activeSuggestion >= 0) {
+          event.preventDefault();
+          chooseSuggestion(visibleSuggestions[activeSuggestion]);
+        } else if (event.key === "Escape") {
+          closeSuggestions();
+        }
+      });
+      document.addEventListener("click", (event) => {
+        if (!event.target.closest(".product-autocomplete")) closeSuggestions();
+      });
+    }
+
+    const searchInput = document.getElementById("product-search");
+    const searchSuggestions = document.getElementById("search-product-suggestions");
+    if (searchInput && searchSuggestions && productHistory.length) {
+      let activeSearchSuggestion = -1;
+      let matchingProducts = [];
+      const closeSearchSuggestions = () => {
+        searchSuggestions.hidden = true;
+        searchInput.setAttribute("aria-expanded", "false");
+        searchInput.removeAttribute("aria-activedescendant");
+        activeSearchSuggestion = -1;
+      };
+      const selectSearchSuggestion = (entry) => {
+        searchInput.value = entry.product;
+        closeSearchSuggestions();
+        searchInput.form.requestSubmit();
+      };
+      const activateSearchSuggestion = (index) => {
+        activeSearchSuggestion = (index + matchingProducts.length) % matchingProducts.length;
+        [...searchSuggestions.children].forEach((button, itemIndex) => {
+          button.classList.toggle("active", itemIndex === activeSearchSuggestion);
+          button.setAttribute("aria-selected", itemIndex === activeSearchSuggestion ? "true" : "false");
+        });
+        const active = searchSuggestions.children[activeSearchSuggestion];
+        searchInput.setAttribute("aria-activedescendant", active.id);
+        active.scrollIntoView({ block: "nearest" });
+      };
+      const showSearchSuggestions = () => {
+        const query = searchInput.value.trim().toLocaleLowerCase();
+        searchSuggestions.replaceChildren();
+        if (!query) {
+          closeSearchSuggestions();
+          return;
+        }
+        matchingProducts = productHistory.filter((entry) => entry.product.toLocaleLowerCase().includes(query)).slice(0, 7);
+        if (!matchingProducts.length) {
+          closeSearchSuggestions();
+          return;
+        }
+        matchingProducts.forEach((entry, index) => {
+          const option = document.createElement("button");
+          option.type = "button";
+          option.id = `search-product-suggestion-${index}`;
+          option.className = "product-suggestion";
+          option.setAttribute("role", "option");
+          option.setAttribute("aria-selected", "false");
+          const name = document.createElement("strong");
+          name.textContent = entry.product;
+          const detail = document.createElement("small");
+          detail.textContent = `${entry.category}${entry.mrp_cents == null ? "" : ` · ₹${(entry.mrp_cents / 100).toFixed(2)} / ${entry.mrp_unit || "unit"}`}`;
+          option.append(name, detail);
+          option.addEventListener("mousedown", (event) => event.preventDefault());
+          option.addEventListener("click", () => selectSearchSuggestion(entry));
+          searchSuggestions.append(option);
+        });
+        searchSuggestions.hidden = false;
+        searchInput.setAttribute("aria-expanded", "true");
+        activeSearchSuggestion = -1;
+      };
+      searchInput.addEventListener("input", showSearchSuggestions);
+      searchInput.addEventListener("focus", showSearchSuggestions);
+      searchInput.addEventListener("keydown", (event) => {
+        if (searchSuggestions.hidden) return;
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          activateSearchSuggestion(activeSearchSuggestion + 1);
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          activateSearchSuggestion(activeSearchSuggestion <= 0 ? matchingProducts.length - 1 : activeSearchSuggestion - 1);
+        } else if (event.key === "Enter" && activeSearchSuggestion >= 0) {
+          event.preventDefault();
+          selectSearchSuggestion(matchingProducts[activeSearchSuggestion]);
+        } else if (event.key === "Escape") {
+          closeSearchSuggestions();
+        }
+      });
+      document.addEventListener("click", (event) => {
+        if (!event.target.closest(".search-autocomplete")) closeSearchSuggestions();
+      });
+    }
+
+    const singleForm = document.querySelector(".single-budget-form");
+    if (singleForm) {
+      const modes = [...singleForm.querySelectorAll('input[name="operation"]')];
+      const hint = singleForm.querySelector(".single-amount-hint");
+      const person = singleForm.querySelector('select[name="person"]');
+      const button = singleForm.querySelector(".single-amount-submit");
+      const updateSingleMode = () => {
+        const adding = singleForm.querySelector('input[name="operation"]:checked').value === "add";
+        modes.forEach((input) => input.closest(".amount-mode-option").classList.toggle("selected", input.checked));
+        const italicHint = document.createElement("em");
+        const holderName = document.createElement("strong");
+        holderName.textContent = person.value;
+        italicHint.append(
+          document.createTextNode(adding ? "Enter money to add to " : "Enter the full monthly amount to replace "),
+          holderName,
+          document.createTextNode(adding ? "’s current monthly amount." : "’s current amount."),
+        );
+        hint.replaceChildren(italicHint);
+        button.firstChild.textContent = adding ? `Add amount to ${person.value} ` : `Replace ${person.value}’s amount `;
+      };
+      modes.forEach((input) => input.addEventListener("change", updateSingleMode));
+      person.addEventListener("change", updateSingleMode);
+      updateSingleMode();
+    }
+
+    const form = document.querySelector(".monthly-amount-form");
+    if (!form) return;
+    const modes = [...form.querySelectorAll('input[name="operation"]')];
+    const hint = form.querySelector(".amount-operation-hint");
+    const button = form.querySelector(".amount-submit");
+    const fields = [...form.querySelectorAll('.budget-input input[type="number"]')];
+    const updateMode = () => {
+      const adding = form.querySelector('input[name="operation"]:checked').value === "add";
+      modes.forEach((input) => input.closest(".amount-mode-option").classList.toggle("selected", input.checked));
+      fields.forEach((field) => { field.value = adding ? "0" : field.dataset.current; });
+      hint.textContent = adding
+        ? "Enter only the new money; it will be added to the current plan."
+        : "Enter the full monthly amount for each person; this replaces the current plan.";
+      button.firstChild.textContent = adding ? "Add to existing amounts " : "Replace monthly amounts ";
+    };
+    modes.forEach((input) => input.addEventListener("change", updateMode));
+    updateMode();
+  })();
+</script>
 {% endblock %}
