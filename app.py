@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+import calendar
 import csv
 from io import BytesIO, StringIO
 import math
@@ -7,7 +8,7 @@ import re
 import sqlite3
 import webbrowser
 from contextlib import closing
-from threading import Timer
+from threading import Event, Thread, Timer
 
 from flask import Flask, abort, flash, g, make_response, redirect, render_template, request, send_file, url_for
 from PIL import Image, ImageDraw, ImageFont
@@ -25,14 +26,14 @@ CATEGORIES = [
     "Household supplies", "Personal care", "Clothing", "Footwear", "Healthcare", "Medicine",
     "Transport", "Fuel", "Housing & rent", "Utilities & bills", "Electricity Bill", "Newspaper",
     "Subscriptions", "Education", "Entertainment", "Travel", "Tobacco", "Gifts & donations",
-    "Investment", "Fees & charges", "Taxes", "Other",
+    "Investment", "Fees & charges", "Taxes", "Other", "Seeds", "Electrical supplies",
 ]
 CATEGORY_DESCRIPTIONS = {
     "Healthcare": "Doctor visits, medical tests, dental care, and other health services.",
     "Medicine": "Prescription or over-the-counter medicines and pharmacy purchases.",
 }
 SPENDERS = ["Maa", "Papa", "Sonal", "On hand cash"]
-QUANTITY_UNITS = ["g", "kg", "piece(s)", "pack(s)", "ml", "L", "set(s)", "item", "none"]
+QUANTITY_UNITS = ["g", "kg", "piece(s)", "pack(s)", "ml", "L", "m", "set(s)", "item", "none"]
 MRP_UNITS = [unit for unit in QUANTITY_UNITS if unit != "none"]
 SPENDER_COLUMNS = {"Maa": "maa", "Papa": "papa", "Sonal": "sonal", "On hand cash": "on_hand_cash"}
 MAX_RECEIPT_BYTES = 10 * 1024 * 1024
@@ -42,6 +43,7 @@ app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-change-this-secret")
 app.config["DATABASE"] = DATABASE
 app.config["MAX_CONTENT_LENGTH"] = MAX_RECEIPT_BYTES + 1024 * 1024
+recurring_stop = Event()
 
 
 def get_db():
@@ -92,6 +94,42 @@ def init_db():
             )
         """)
         db.execute("""
+            CREATE TABLE IF NOT EXISTS saved_total_amount (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                amount_cents INTEGER NOT NULL DEFAULT 0 CHECK (amount_cents >= 0),
+                updated_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS saved_person_amounts (
+                person TEXT PRIMARY KEY,
+                amount_cents INTEGER NOT NULL DEFAULT 0 CHECK (amount_cents >= 0),
+                updated_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS recurring_payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product TEXT NOT NULL,
+                amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+                category TEXT NOT NULL,
+                spent_by TEXT NOT NULL,
+                day_of_month INTEGER NOT NULL CHECK (day_of_month BETWEEN 1 AND 31),
+                next_due_date TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+                created_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS recurring_payment_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payment_id INTEGER NOT NULL,
+                due_date TEXT NOT NULL,
+                entry_id INTEGER NOT NULL,
+                UNIQUE (payment_id, due_date)
+            )
+        """)
+        db.execute("""
             CREATE TABLE IF NOT EXISTS budget_transfers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 month TEXT NOT NULL,
@@ -99,9 +137,13 @@ def init_db():
                 to_person TEXT NOT NULL,
                 amount_rupees INTEGER NOT NULL CHECK (amount_rupees > 0),
                 note TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                applied_to_budget INTEGER NOT NULL DEFAULT 1
             )
         """)
+        transfer_columns = {row[1] for row in db.execute("PRAGMA table_info(budget_transfers)")}
+        if "applied_to_budget" not in transfer_columns:
+            db.execute("ALTER TABLE budget_transfers ADD COLUMN applied_to_budget INTEGER NOT NULL DEFAULT 1")
         budget_columns = {row[1] for row in db.execute("PRAGMA table_info(monthly_budgets)")}
         for column in ("maa_savings", "papa_savings", "sonal_savings", "on_hand_cash_savings"):
             if column not in budget_columns:
@@ -126,6 +168,64 @@ def init_db():
         if "receipt_data" not in columns:
             db.execute("ALTER TABLE entries ADD COLUMN receipt_data BLOB")
         db.commit()
+
+
+def next_monthly_due(current_due, day_of_month):
+    month = current_due.month + 1
+    year = current_due.year + (1 if month > 12 else 0)
+    if month > 12:
+        month = 1
+    return date(year, month, min(day_of_month, calendar.monthrange(year, month)[1]))
+
+
+def process_due_recurring_payments(today=None):
+    today = today or datetime.now().astimezone().date()
+    with closing(sqlite3.connect(app.config["DATABASE"], timeout=30)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN IMMEDIATE")
+        payments = db.execute(
+            "SELECT * FROM recurring_payments WHERE active = 1 ORDER BY id"
+        ).fetchall()
+        for payment in payments:
+            due_date = date.fromisoformat(payment["next_due_date"])
+            while due_date <= today:
+                due_text = due_date.isoformat()
+                already_processed = db.execute(
+                    "SELECT 1 FROM recurring_payment_runs WHERE payment_id = ? AND due_date = ?",
+                    (payment["id"], due_text),
+                ).fetchone()
+                if not already_processed:
+                    created_at = datetime.combine(due_date, datetime.min.time()).astimezone().isoformat(timespec="seconds")
+                    cursor = db.execute(
+                        "INSERT INTO entries (product, quantity, quantity_unit, mrp_cents, mrp_unit, "
+                        "amount_cents, category, spent_by, created_at) VALUES (?, 1, 'none', NULL, NULL, ?, ?, ?, ?)",
+                        (payment["product"], payment["amount_cents"], payment["category"], payment["spent_by"], created_at),
+                    )
+                    db.execute(
+                        "INSERT INTO recurring_payment_runs (payment_id, due_date, entry_id) VALUES (?, ?, ?)",
+                        (payment["id"], due_text, cursor.lastrowid),
+                    )
+                due_date = next_monthly_due(due_date, payment["day_of_month"])
+            db.execute(
+                "UPDATE recurring_payments SET next_due_date = ? WHERE id = ?",
+                (due_date.isoformat(), payment["id"]),
+            )
+        db.commit()
+
+
+def recurring_scheduler():
+    while not recurring_stop.is_set():
+        try:
+            process_due_recurring_payments()
+        except (sqlite3.Error, ValueError):
+            app.logger.exception("Could not process a due recurring payment")
+        recurring_stop.wait(30)
+
+
+def start_recurring_scheduler():
+    if not getattr(app, "_recurring_scheduler_started", False):
+        app._recurring_scheduler_started = True
+        Thread(target=recurring_scheduler, name="ledger-recurring-payments", daemon=True).start()
 
 
 def parse_amount(value):
@@ -229,6 +329,10 @@ def filtered_entries():
     search = request.args.get("q", "").strip()
     start_date = request.args.get("start_date", "").strip()
     end_date = request.args.get("end_date", "").strip()
+    if "start_date" not in request.args and "end_date" not in request.args:
+        today = datetime.now().astimezone().date()
+        start_date = today.replace(day=1).isoformat()
+        end_date = today.isoformat()
     if categories:
         conditions.append("category IN (" + ", ".join("?" for _ in categories) + ")")
         values.extend(categories)
@@ -254,8 +358,26 @@ def filtered_entries():
     return rows, categories, search, start_date, end_date
 
 
+def budget_transfer_adjustments(db, month):
+    """Net transfers recorded separately from the monthly plan, in cents."""
+    adjustments = {person: 0 for person in SPENDERS}
+    rows = db.execute(
+        "SELECT from_person, to_person, amount_rupees FROM budget_transfers "
+        "WHERE month = ? AND applied_to_budget = 0",
+        (month,),
+    ).fetchall()
+    for row in rows:
+        amount = row["amount_rupees"] * 100
+        if row["from_person"] in adjustments:
+            adjustments[row["from_person"]] -= amount
+        if row["to_person"] in adjustments:
+            adjustments[row["to_person"]] += amount
+    return adjustments
+
+
 @app.get("/")
 def index():
+    process_due_recurring_payments()
     db = get_db()
     local_now = datetime.now().astimezone()
     today = local_now.date()
@@ -285,6 +407,7 @@ def index():
     budget = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (budget_month,)).fetchone()
     allocated = {name: (budget[column] if budget else 0) for name, column in SPENDER_COLUMNS.items()}
     savings_targets = {name: (budget[column + "_savings"] if budget else 0) for name, column in SPENDER_COLUMNS.items()}
+    transfer_adjustments = budget_transfer_adjustments(db, budget_month)
     spent_rows = db.execute(
         "SELECT spent_by, COALESCE(SUM(amount_cents), 0) AS spent FROM entries "
         "WHERE substr(created_at, 1, 7) = ? GROUP BY spent_by", (budget_month,)
@@ -306,15 +429,44 @@ def index():
         product_history.append(dict(row))
         if len(product_history) >= 150:
             break
-    available = {name: allocated[name] * 100 - spent[name] - savings_targets[name] * 100 for name in SPENDERS}
+    available = {
+        name: allocated[name] * 100 + transfer_adjustments[name] - spent[name] - savings_targets[name] * 100
+        for name in SPENDERS
+    }
     budget_total = sum(allocated.values())
+    funds_total = budget_total * 100
     savings_total = sum(savings_targets.values())
     spent_total = sum(spent.values())
-    available_total = budget_total * 100 - spent_total - savings_total * 100
+    available_total = funds_total - spent_total - savings_total * 100
+    closing_amounts = {
+        name: allocated[name] * 100 + transfer_adjustments[name] - spent[name]
+        for name in SPENDERS
+    }
+    closing_total = sum(closing_amounts.values())
     recent_transfers = db.execute(
         "SELECT * FROM budget_transfers WHERE month = ? ORDER BY created_at DESC, id DESC LIMIT 5",
         (budget_month,),
     ).fetchall()
+    total_amount_row = db.execute(
+        "SELECT amount_cents, updated_at FROM saved_total_amount WHERE id = 1"
+    ).fetchone()
+    saved_person_rows = db.execute(
+        "SELECT person, amount_cents, updated_at FROM saved_person_amounts"
+    ).fetchall()
+    recurring_payments = db.execute(
+        "SELECT * FROM recurring_payments ORDER BY active DESC, next_due_date, id"
+    ).fetchall()
+    saved_person_amounts = {column: 0 for column in SPENDER_COLUMNS.values()}
+    for row in saved_person_rows:
+        column = SPENDER_COLUMNS.get(row["person"])
+        if column:
+            saved_person_amounts[column] = row["amount_cents"]
+    if saved_person_rows:
+        saved_total_amount = sum(saved_person_amounts.values())
+        saved_total_updated_at = max(row["updated_at"] for row in saved_person_rows)
+    else:
+        saved_total_amount = total_amount_row["amount_cents"] if total_amount_row else 0
+        saved_total_updated_at = total_amount_row["updated_at"] if total_amount_row else None
     return render_template(
         "index.html", entries=entries, categories=CATEGORIES, category_descriptions=CATEGORY_DESCRIPTIONS,
         quantity_units=QUANTITY_UNITS, mrp_units=MRP_UNITS, product_history=product_history,
@@ -323,8 +475,11 @@ def index():
         count=len(entries), category_totals=category_totals,
         visible_total=visible_total, budget_month=budget_month,
         current_month=current_month, allocated=allocated, spent=spent,
+        current_date=local_now.date().isoformat(),
         available=available, budget_total=budget_total,
+        funds_total=funds_total,
         spent_total=spent_total, available_total=available_total,
+        closing_amounts=closing_amounts, closing_total=closing_total,
         savings_targets=savings_targets, savings_total=savings_total,
         spender_columns=SPENDER_COLUMNS,
         budget_updated_at=budget["updated_at"] if budget else None,
@@ -335,7 +490,116 @@ def index():
         yesterday_label=yesterday.strftime("%A, %d %b"),
         invoice_default_date=today.isoformat(),
         recent_transfers=recent_transfers,
+        saved_total_amount=saved_total_amount,
+        saved_total_updated_at=saved_total_updated_at,
+        saved_person_amounts=saved_person_amounts,
+        recurring_payments=recurring_payments,
     )
+
+
+@app.post("/recurring-payments")
+def create_recurring_payment():
+    product = request.form.get("product", "").strip()[:120]
+    category = request.form.get("category", "")
+    spent_by = request.form.get("spent_by", "")
+    raw_due_date = request.form.get("start_date", "")
+    try:
+        amount_cents = parse_amount(request.form.get("amount", "").strip())
+        due_date = date.fromisoformat(raw_due_date)
+        if amount_cents <= 0 or not product or category not in CATEGORIES or spent_by not in SPENDERS:
+            raise ValueError
+        if due_date < datetime.now().astimezone().date():
+            raise ValueError
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        flash("Enter an item, valid amount, category, person, and a date today or later.", "error")
+        return redirect(url_for("index"))
+
+    db = get_db()
+    db.execute(
+        "INSERT INTO recurring_payments "
+        "(product, amount_cents, category, spent_by, day_of_month, next_due_date, active, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+        (product, amount_cents, category, spent_by, due_date.day, due_date.isoformat(),
+         datetime.now().astimezone().isoformat(timespec="seconds")),
+    )
+    db.commit()
+    flash(f"Monthly autopay for {product} was saved. Next due {due_date.isoformat()}.", "success")
+    return redirect(url_for("index"))
+
+
+@app.post("/recurring-payments/<int:payment_id>/toggle")
+def toggle_recurring_payment(payment_id):
+    db = get_db()
+    payment = db.execute(
+        "SELECT active, product, day_of_month, next_due_date FROM recurring_payments WHERE id = ?",
+        (payment_id,),
+    ).fetchone()
+    if payment is None:
+        abort(404)
+    active = 0 if payment["active"] else 1
+    next_due_date = payment["next_due_date"]
+    if active:
+        due_date = date.fromisoformat(next_due_date)
+        today = datetime.now().astimezone().date()
+        while due_date <= today:
+            due_date = next_monthly_due(due_date, payment["day_of_month"])
+        next_due_date = due_date.isoformat()
+    db.execute(
+        "UPDATE recurring_payments SET active = ?, next_due_date = ? WHERE id = ?",
+        (active, next_due_date, payment_id),
+    )
+    db.commit()
+    flash(f"Monthly autopay for {payment['product']} {'resumed' if active else 'paused'}.", "success")
+    return redirect(url_for("index"))
+
+
+@app.post("/recurring-payments/<int:payment_id>/delete")
+def delete_recurring_payment(payment_id):
+    db = get_db()
+    payment = db.execute(
+        "SELECT product FROM recurring_payments WHERE id = ?", (payment_id,)
+    ).fetchone()
+    if payment is None:
+        abort(404)
+    db.execute("DELETE FROM recurring_payment_runs WHERE payment_id = ?", (payment_id,))
+    db.execute("DELETE FROM recurring_payments WHERE id = ?", (payment_id,))
+    db.commit()
+    flash(f"Recurring autopay for {payment['product']} was deleted. Existing expense entries were kept.", "success")
+    return redirect(url_for("index"))
+
+
+@app.post("/recurring-payments/<int:payment_id>/edit")
+def edit_recurring_payment(payment_id):
+    db = get_db()
+    payment = db.execute(
+        "SELECT product FROM recurring_payments WHERE id = ?", (payment_id,)
+    ).fetchone()
+    if payment is None:
+        abort(404)
+
+    product = request.form.get("product", "").strip()[:120]
+    category = request.form.get("category", "")
+    spent_by = request.form.get("spent_by", "")
+    raw_due_date = request.form.get("next_due_date", "")
+    try:
+        amount_cents = parse_amount(request.form.get("amount", "").strip())
+        due_date = date.fromisoformat(raw_due_date)
+        if amount_cents <= 0 or not product or category not in CATEGORIES or spent_by not in SPENDERS:
+            raise ValueError
+        if due_date < datetime.now().astimezone().date():
+            raise ValueError
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        flash("Enter a valid item, amount, category, person, and future payment date.", "error")
+        return redirect(url_for("index"))
+
+    db.execute(
+        "UPDATE recurring_payments SET product = ?, amount_cents = ?, category = ?, spent_by = ?, "
+        "day_of_month = ?, next_due_date = ? WHERE id = ?",
+        (product, amount_cents, category, spent_by, due_date.day, due_date.isoformat(), payment_id),
+    )
+    db.commit()
+    flash(f"Future payments for {product} were updated. Existing expense entries were kept.", "success")
+    return redirect(url_for("index"))
 
 
 @app.post("/budgets")
@@ -357,55 +621,62 @@ def save_budget():
         return redirect(url_for("index", budget_month=month))
     updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
     db = get_db()
-    operation = request.form.get("operation", "add")
-    if operation not in {"add", "replace"}:
-        flash("Choose whether to add to or replace the monthly amounts.", "error")
-        return redirect(url_for("index", budget_month=month))
-    current = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
-    if operation == "add":
-        for column, amount in amounts.items():
-            existing = current[column] if current else 0
-            if existing + amount > 999999999:
-                flash("The resulting monthly amount is too large. Enter a smaller addition.", "error")
-                return redirect(url_for("index", budget_month=month))
-        if current:
-            db.execute(
-                "UPDATE monthly_budgets SET maa = maa + ?, papa = papa + ?, sonal = sonal + ?, "
-                "on_hand_cash = on_hand_cash + ?, updated_at = ? WHERE month = ?",
-                (amounts["maa"], amounts["papa"], amounts["sonal"], amounts["on_hand_cash"], updated_at, month),
-            )
-        else:
-            db.execute(
-                "INSERT INTO monthly_budgets (month, maa, papa, sonal, on_hand_cash, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (month, amounts["maa"], amounts["papa"], amounts["sonal"], amounts["on_hand_cash"], updated_at),
-            )
-        message = "Amounts added to the existing monthly plan."
-    else:
-        db.execute(
-            "INSERT INTO monthly_budgets (month, maa, papa, sonal, on_hand_cash, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(month) DO UPDATE SET "
-            "maa = excluded.maa, papa = excluded.papa, sonal = excluded.sonal, "
-            "on_hand_cash = excluded.on_hand_cash, updated_at = excluded.updated_at",
-            (month, amounts["maa"], amounts["papa"], amounts["sonal"], amounts["on_hand_cash"], updated_at),
-        )
-        message = "Monthly amounts replaced. Balances include this month's recorded expenses."
+    db.execute(
+        "INSERT INTO monthly_budgets "
+        "(month, maa, papa, sonal, on_hand_cash, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(month) DO UPDATE SET "
+        "maa = excluded.maa, papa = excluded.papa, sonal = excluded.sonal, "
+        "on_hand_cash = excluded.on_hand_cash, updated_at = excluded.updated_at",
+        (month, amounts["maa"], amounts["papa"], amounts["sonal"], amounts["on_hand_cash"], updated_at),
+    )
+    message = "Monthly amounts replaced. Expenses recorded for the selected month remain deducted."
     db.commit()
     flash(message, "success")
     return redirect(url_for("index", budget_month=month))
+
+
+@app.post("/saved-total-amount")
+def save_total_amount():
+    amounts = {}
+    try:
+        for person, column in SPENDER_COLUMNS.items():
+            amount_cents = parse_amount(request.form.get(column, "").strip())
+            if amount_cents > 999999999999:
+                raise ValueError
+            amounts[person] = amount_cents
+    except (ValueError, AttributeError, OverflowError):
+        flash("Enter a valid non-negative amount for each person.", "error")
+        return redirect(url_for("index"))
+
+    updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    db = get_db()
+    for person, amount_cents in amounts.items():
+        db.execute(
+            "INSERT INTO saved_person_amounts (person, amount_cents, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(person) DO UPDATE SET amount_cents = excluded.amount_cents, updated_at = excluded.updated_at",
+            (person, amount_cents, updated_at),
+        )
+    total_cents = sum(amounts.values())
+    db.execute(
+        "INSERT INTO saved_total_amount (id, amount_cents, updated_at) VALUES (1, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET amount_cents = excluded.amount_cents, updated_at = excluded.updated_at",
+        (total_cents, updated_at),
+    )
+    db.commit()
+    flash("Individual amounts and their combined total were saved independently of the monthly plan.", "success")
+    return redirect(url_for("index"))
 
 
 @app.post("/budgets/single")
 def save_single_budget_amount():
     month = request.form.get("month", "")
     person = request.form.get("person", "")
-    operation = request.form.get("operation", "")
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
         flash("Choose a valid month for the expenditure budget.", "error")
         return redirect(url_for("index"))
     column = SPENDER_COLUMNS.get(person)
-    if column is None or operation not in {"add", "replace"}:
-        flash("Choose a person and whether to add or replace their amount.", "error")
+    if column is None:
+        flash("Choose a person from the list.", "error")
         return redirect(url_for("index", budget_month=month))
     try:
         amount = int(request.form.get("amount", "").strip())
@@ -417,11 +688,6 @@ def save_single_budget_amount():
 
     db = get_db()
     current = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
-    current_amount = current[column] if current else 0
-    if operation == "add" and current_amount + amount > 999999999:
-        flash("The resulting monthly amount is too large. Enter a smaller addition.", "error")
-        return redirect(url_for("index", budget_month=month))
-
     updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
     if current is None:
         db.execute(
@@ -429,16 +695,12 @@ def save_single_budget_amount():
             "VALUES (?, 0, 0, 0, 0, ?)",
             (month, updated_at),
         )
-    expression = f"{column} + ?" if operation == "add" else "?"
     db.execute(
-        f"UPDATE monthly_budgets SET {column} = {expression}, updated_at = ? WHERE month = ?",
+        f"UPDATE monthly_budgets SET {column} = ?, updated_at = ? WHERE month = ?",
         (amount, updated_at, month),
     )
     db.commit()
-    if operation == "add":
-        message = f"Added ₹{amount:,} to {person}’s monthly amount. Other people’s amounts were left unchanged."
-    else:
-        message = f"Set {person}’s monthly amount to ₹{amount:,}. Other people’s amounts were left unchanged."
+    message = f"Replaced {person}’s monthly amount with ₹{amount:,}. Other people’s amounts were left unchanged."
     flash(message, "success")
     return redirect(url_for("index", budget_month=month))
 
@@ -471,28 +733,37 @@ def transfer_budget():
         db.execute("BEGIN IMMEDIATE")
         budget = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
         if budget is None:
-            raise ValueError("Set the monthly amounts before transferring between people.")
+            updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+            db.execute(
+                "INSERT INTO monthly_budgets (month, maa, papa, sonal, on_hand_cash, updated_at) "
+                "VALUES (?, 0, 0, 0, 0, ?)",
+                (month, updated_at),
+            )
+            budget = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
         source_column = SPENDER_COLUMNS[source]
-        destination_column = SPENDER_COLUMNS[destination]
         spent_row = db.execute(
             "SELECT COALESCE(SUM(amount_cents), 0) AS spent FROM entries "
             "WHERE substr(created_at, 1, 7) = ? AND spent_by = ?",
             (month, source),
         ).fetchone()
         savings_column = source_column + "_savings"
-        source_left = budget[source_column] * 100 - spent_row["spent"] - budget[savings_column] * 100
+        transfer_adjustments = budget_transfer_adjustments(db, month)
+        source_left = (
+            budget[source_column] * 100 + transfer_adjustments[source]
+            - spent_row["spent"] - budget[savings_column] * 100
+        )
         if amount * 100 > source_left:
             raise ValueError(f"{source} only has ₹{max(source_left, 0) / 100:,.2f} left to transfer this month.")
 
         updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
         db.execute(
-            f"UPDATE monthly_budgets SET {source_column} = {source_column} - ?, "
-            f"{destination_column} = {destination_column} + ?, updated_at = ? WHERE month = ?",
-            (amount, amount, updated_at, month),
+            "UPDATE monthly_budgets SET updated_at = ? WHERE month = ?",
+            (updated_at, month),
         )
         db.execute(
-            "INSERT INTO budget_transfers (month, from_person, to_person, amount_rupees, note, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO budget_transfers "
+            "(month, from_person, to_person, amount_rupees, note, created_at, applied_to_budget) "
+            "VALUES (?, ?, ?, ?, ?, ?, 0)",
             (month, source, destination, amount, note, updated_at),
         )
         db.commit()
@@ -684,6 +955,7 @@ def download_available_balance():
     budget = db.execute("SELECT * FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
     allocated = {name: (budget[column] if budget else 0) for name, column in SPENDER_COLUMNS.items()}
     savings_targets = {name: (budget[column + "_savings"] if budget else 0) for name, column in SPENDER_COLUMNS.items()}
+    transfer_adjustments = budget_transfer_adjustments(db, month)
     spent_rows = db.execute(
         "SELECT spent_by, COALESCE(SUM(amount_cents), 0) AS spent FROM entries "
         "WHERE substr(created_at, 1, 7) = ? GROUP BY spent_by", (month,),
@@ -693,7 +965,7 @@ def download_available_balance():
         if row["spent_by"] in spent:
             spent[row["spent_by"]] = row["spent"]
     available = {
-        name: allocated[name] * 100 - spent[name] - savings_targets[name] * 100
+        name: allocated[name] * 100 + transfer_adjustments[name] - spent[name] - savings_targets[name] * 100
         for name in SPENDERS
     }
     width = 1060
@@ -720,7 +992,7 @@ def download_available_balance():
     draw.line((margin, y, width - margin, y), fill=(222, 229, 222), width=2)
     y += 22
     columns = [margin, 360, 530, 695, 870, width - margin]
-    headers = ["PERSON", "PLANNED", "SPENT", "SAVINGS", "AVAILABLE"]
+    headers = ["PERSON", "FUNDS", "SPENT", "SAVINGS", "AVAILABLE"]
     for index, header in enumerate(headers):
         if index == 0:
             draw.text((columns[0], y), header, font=small, fill=muted)
@@ -729,7 +1001,8 @@ def download_available_balance():
     y += 38
     for person in SPENDERS:
         draw.text((columns[0], y), person, font=regular, fill=ink)
-        values = [allocated[person], spent[person] / 100, savings_targets[person], available[person] / 100]
+        funds = (allocated[person] * 100 + transfer_adjustments[person]) / 100
+        values = [funds, spent[person] / 100, savings_targets[person], available[person] / 100]
         for index, value in enumerate(values, 1):
             draw.text((columns[index + 1] - 8, y), f"₹{value:,.2f}", font=regular, fill=green if index == 4 else ink, anchor="ra")
         y += 53
@@ -739,7 +1012,7 @@ def download_available_balance():
     draw.text((columns[0], y + 9), "TOTAL AVAILABLE", font=bold, fill=ink)
     draw.text((width - margin, y + 4), f"₹{total_available / 100:,.2f}", font=total_font, fill=green, anchor="ra")
     y += 72
-    draw.text((width // 2, y), "Planned funds less recorded spending and savings targets.", font=small, fill=muted, anchor="ma")
+    draw.text((width // 2, y), "Monthly plan less recorded spending and savings targets.", font=small, fill=muted, anchor="ma")
     image = image.crop((0, 0, width, min(height, y + 48)))
     output = BytesIO()
     image.save(output, format="PNG", optimize=True)
@@ -841,4 +1114,5 @@ if __name__ == "__main__":
     # Flask's debug reloader starts a second process; open the browser only there.
     if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         Timer(1, lambda: webbrowser.open_new(f"http://127.0.0.1:{PORT}")).start()
+        start_recurring_scheduler()
     app.run(host=HOST, port=PORT, debug=debug)

@@ -30,11 +30,15 @@ The database file is created automatically on first run. Amounts are shown in In
 
 New entries include a **Spent by** choice: Maa, Papa, Sonal, or On hand cash. Existing entries are preserved during the database update and show **Not specified** until you edit them.
 
-Use **Manage monthly amounts** to add new money on top of each source's existing monthly plan, or switch to **Replace existing amounts** to set the full plan directly. Expand **Change one person’s amount** to add to or replace only one person's monthly amount while leaving the others unchanged. Recorded expenses are deducted from the matching source's available balance for the month in which they were entered. The dashboard shows planned, spent, and remaining amounts by source and in total.
+Use **Manage monthly amounts** to replace each source's full monthly plan. Expand **Change one person’s amount** to replace only that person's amount while leaving the others unchanged. Each month starts from its own saved amounts; balances from earlier months do not carry forward. Recorded expenses for the selected month remain deducted. **Month-end closing amount** shows the selected month's projected balance and can be expanded for each person's amount.
 
-Use **Monthly Savings Target** to reserve a whole-rupee amount from each source for next month. Savings targets are deducted from this month's ready-to-spend amount and are stored with their own update timestamp. They are targets only; after you save money, include the actual carried-forward amount in next month's expenditure plan.
+Use **Monthly Savings Target** to reserve a whole-rupee amount from each source for next month. Savings targets are deducted from this month's ready-to-spend amount and are stored with their own update timestamp.
 
-Search by product name, select one or more categories, and filter by a start and end date to see the total for that period. Use **CSV** to download the currently matching entries for a spreadsheet.
+Use the independent **Total Amount** card to enter the current amount held by Maa, Papa, Sonal, and On hand cash. The popup adds those values into a combined total, stores the individual amounts in a separate SQLite table, and displays when they were last saved. These amounts do not affect the monthly plan, expenses, or savings targets.
+
+Use **Recurring autopay** to schedule a monthly bill with its first payment date, category, amount, and person to deduct it from. While the app is running, due payments are recorded automatically. If it was closed on a due date, missed payments are recorded when the app starts again. Each run creates a regular expense entry. Saved autopays can be edited, paused, resumed, or deleted; editing applies to future payments, and deleting keeps expense entries already recorded.
+
+Search by product name, select one or more categories, and filter by a start and end date to see the total for that period. The dashboard defaults to the current month and resets to it automatically when a new month begins. Clear both date fields and submit to see all history. Use **CSV** to download the currently matching entries for a spreadsheet.
 
 Attach an optional PNG, JPG, or PDF receipt to an expense (up to 10 MB). Receipts are stored in the SQLite database and can be viewed inside the ledger from the entry’s **Receipt** action; edit an entry to replace or remove its receipt.
 

@@ -12,14 +12,31 @@
   <article class="summary-card budget-card summary-budget-card"><div class="budget-heading"><div><div class="eyebrow">MONTHLY PLAN</div><h3>Total Amount Ready for Expenditure</h3></div><span class="budget-icon">₹</span></div>
     <div class="budget-month-label">{{ budget_month }}{% if budget_month == current_month %}<span>THIS MONTH</span>{% endif %}</div>
     <div class="budget-ready {% if available_total < 0 %}negative-balance{% endif %}">{{ available_total|money }}</div>
-    <div class="budget-caption">{{ spent_total|money }} spent · {{ (savings_total * 100)|money }} to save of {{ (budget_total * 100)|money }}</div>
+    <div class="budget-caption">{{ spent_total|money }} spent · {{ (savings_total * 100)|money }} to save of {{ funds_total|money }} planned</div>
     <details class="budget-expanded"><summary>View balances and manage amounts</summary>
       <div class="budget-people">{% for person in spenders %}<div class="budget-person"><div class="budget-person-line"><strong>{{ person }}</strong><span class="person-available {% if available[person] < 0 %}negative-balance{% endif %}">{{ available[person]|money }} left</span></div></div>{% endfor %}</div>
       <details class="budget-details"><summary>View planned and spent amounts</summary><div>{% for person in spenders %}<p><strong>{{ person }}</strong><span>{{ (allocated[person] * 100)|money }} planned · {{ spent[person]|money }} spent</span></p>{% endfor %}</div></details>
       <details class="budget-transfer"><summary>Transfer money between people</summary><p class="transfer-hint">Moves this month’s unspent amount. The total monthly plan stays the same.</p><form method="post" action="{{ url_for('transfer_budget') }}" class="transfer-form"><input type="hidden" name="month" value="{{ budget_month }}"><label>FROM<select name="from_person" required>{% for person in spenders %}<option value="{{ person }}">{{ person }}</option>{% endfor %}</select></label><label>TO<select name="to_person" required>{% for person in spenders %}<option value="{{ person }}">{{ person }}</option>{% endfor %}</select></label><label class="transfer-amount">AMOUNT (₹)<input type="number" name="amount" min="1" step="1" placeholder="0" required></label><label class="transfer-note">NOTE · OPTIONAL<input type="text" name="note" maxlength="120" placeholder="e.g. Shared grocery money"></label><button class="button submit-button" type="submit">Transfer amount <span>↗</span></button></form></details>
       <details class="transfer-history"><summary>Recent transfers</summary>{% if recent_transfers %}<div>{% for transfer in recent_transfers %}<p><span><strong>{{ transfer.from_person }}</strong> → <strong>{{ transfer.to_person }}</strong>{% if transfer.note %}<small>{{ transfer.note }}</small>{% endif %}</span><b>{{ (transfer.amount_rupees * 100)|money }}</b></p>{% endfor %}</div>{% else %}<p class="no-transfers">No transfers for {{ budget_month }} yet.</p>{% endif %}</details>
       {% if budget_updated_at %}<div class="budget-updated">Amounts last saved {{ budget_updated_at|replace('T', ' · ') }}</div>{% endif %}
-      <details class="budget-editor"><summary>Manage monthly amounts</summary><form method="post" action="{{ url_for('save_budget') }}" class="monthly-amount-form"><label class="budget-month-input">MONTH<input type="month" name="month" value="{{ budget_month }}" required></label><div class="amount-operation-label"><span class="amount-mode-heading">UPDATE METHOD</span><div class="amount-mode-switch" role="radiogroup" aria-label="Monthly amount update method"><label class="amount-mode-option selected"><input type="radio" name="operation" value="add" checked><span class="amount-mode-icon">＋</span><span class="amount-mode-copy"><strong>Add money</strong><small>Top up the current plan</small></span></label><label class="amount-mode-option"><input type="radio" name="operation" value="replace"><span class="amount-mode-icon">↻</span><span class="amount-mode-copy"><strong>Replace amounts</strong><small>Set a new full plan</small></span></label></div></div><p class="amount-operation-hint">Enter only the new money; it will be added to the current plan.</p>{% for person in spenders %}<label class="budget-input">{{ person }} <span>₹</span><input type="number" name="{{ spender_columns[person] }}" min="0" max="999999999" step="1" value="0" data-current="{{ allocated[person] }}" required></label>{% endfor %}<button class="button submit-button amount-submit" type="submit">Add to existing amounts <span>↗</span></button></form><details class="single-budget-editor"><summary>Change one person’s amount</summary><p class="single-budget-note">Update just one person’s plan. Everyone else stays unchanged.</p><form method="post" action="{{ url_for('save_single_budget_amount') }}" class="single-budget-form"><label class="budget-month-input">MONTH<input type="month" name="month" value="{{ budget_month }}" required></label><label class="budget-input single-person-field">PERSON<select name="person" required>{% for person in spenders %}<option value="{{ person }}">{{ person }}</option>{% endfor %}</select></label><div class="amount-operation-label single-operation-label"><span class="amount-mode-heading">UPDATE METHOD</span><div class="amount-mode-switch" role="radiogroup" aria-label="Single person amount update method"><label class="amount-mode-option selected"><input type="radio" name="operation" value="add" checked><span class="amount-mode-icon">＋</span><span class="amount-mode-copy"><strong>Add amount</strong><small>Top up this person’s plan</small></span></label><label class="amount-mode-option"><input type="radio" name="operation" value="replace"><span class="amount-mode-icon">↻</span><span class="amount-mode-copy"><strong>Replace amount</strong><small>Set a new full amount</small></span></label></div></div><p class="amount-operation-hint single-amount-hint">Enter money to add to this person’s current monthly amount.</p><label class="budget-input single-amount-field">AMOUNT <span>₹</span><input type="number" name="amount" min="0" max="999999999" step="1" placeholder="0" required></label><button class="button submit-button single-amount-submit" type="submit">Add amount <span>↗</span></button></form></details></details>
+      <details class="budget-editor"><summary>Manage monthly amounts</summary>
+        <form method="post" action="{{ url_for('save_budget') }}" class="monthly-amount-form">
+          <label class="budget-month-input">MONTH<input type="month" name="month" value="{{ budget_month }}" required></label>
+          <p class="amount-operation-hint">Enter each person’s full amount for this month. It replaces the previous plan; only this month’s expenses and savings target affect the balance.</p>
+          {% for person in spenders %}<label class="budget-input">{{ person }} <span>₹</span><input type="number" name="{{ spender_columns[person] }}" min="0" max="999999999" step="1" value="{{ allocated[person] }}" required></label>{% endfor %}
+          <button class="button submit-button amount-submit" type="submit">Replace monthly amounts <span>↗</span></button>
+        </form>
+        <details class="single-budget-editor"><summary>Change one person’s amount</summary>
+          <p class="single-budget-note">Replace one person’s full amount for this month. Everyone else stays unchanged.</p>
+          <form method="post" action="{{ url_for('save_single_budget_amount') }}" class="single-budget-form">
+            <label class="budget-month-input">MONTH<input type="month" name="month" value="{{ budget_month }}" required></label>
+            <label class="budget-input single-person-field">PERSON<select name="person" required>{% for person in spenders %}<option value="{{ person }}" data-current="{{ allocated[spender_columns[person]] }}">{{ person }}</option>{% endfor %}</select></label>
+            <p class="amount-operation-hint single-amount-hint"><em>Enter the full monthly amount for Maa. This replaces their previous plan; this month’s expenses and savings target still apply.</em></p>
+            <label class="budget-input single-amount-field">AMOUNT <span>₹</span><input type="number" name="amount" min="0" max="999999999" step="1" value="{{ allocated[spender_columns[spenders[0]]] }}" required></label>
+            <button class="button submit-button single-amount-submit" type="submit">Replace amount for {{ spenders[0] }} <span>↗</span></button>
+          </form>
+        </details>
+      </details>
     </details>
   </article>
   <article class="summary-card savings-card"><div class="budget-heading"><div><div class="eyebrow">SAVING FOR NEXT MONTH</div><h3>Monthly Savings Target</h3></div><span class="savings-icon">↗</span></div>
@@ -37,6 +54,44 @@
 <section class="daily-summary" aria-label="Daily expense totals">
   <article class="daily-card"><div class="daily-card-heading"><span class="summary-label">TODAY'S TOTAL EXPENSE</span><span class="daily-icon today-icon">↗</span></div><div class="daily-total">{{ today_total|money }}</div><div class="daily-date">{{ today_label }}</div></article>
   <article class="daily-card"><div class="daily-card-heading"><span class="summary-label">YESTERDAY'S TOTAL EXPENSE</span><span class="daily-icon yesterday-icon">◷</span></div><div class="daily-total">{{ yesterday_total|money }}</div><div class="daily-date">{{ yesterday_label }}</div></article>
+  <article class="daily-card closing-card"><div class="daily-card-heading"><span class="summary-label">MONTH-END CLOSING AMOUNT</span><span class="daily-icon closing-icon">₹</span></div><div class="daily-total {% if closing_total < 0 %}negative-balance{% endif %}">{{ closing_total|money }}</div><div class="daily-date">{{ budget_month }} · projected balance after this month’s recorded expenses</div><details class="closing-details"><summary>View closing amount by person</summary><div>{% for person in spenders %}<p><strong>{{ person }}</strong><span class="{% if closing_amounts[person] < 0 %}negative-balance{% endif %}">{{ closing_amounts[person]|money }}</span></p>{% endfor %}</div></details></article>
+</section>
+
+<section class="saved-total-section" aria-label="Independent total amount">
+  <article class="daily-card saved-total-card">
+    <div class="daily-card-heading"><span class="summary-label">TOTAL AMOUNT</span><span class="daily-icon saved-total-icon">₹</span></div>
+    <div class="daily-total">{{ saved_total_amount|money }}</div>
+    <div class="saved-total-footer"><span class="daily-date">{% if saved_total_updated_at %}Amount as of {{ saved_total_updated_at|replace('T', ' · ') }}{% else %}Amount as of not saved yet{% endif %}</span><button class="saved-total-edit" id="open-total-amount" type="button">Set total amount <span>↗</span></button></div>
+  </article>
+</section>
+
+<div class="amount-modal" id="total-amount-modal" hidden>
+  <section class="amount-dialog" role="dialog" aria-modal="true" aria-labelledby="total-amount-title">
+    <header class="amount-dialog-header"><div><span class="eyebrow">INDEPENDENT BALANCE</span><h2 id="total-amount-title">Set total amount</h2></div><button class="amount-modal-close" type="button" aria-label="Close total amount editor">×</button></header>
+    <p class="amount-dialog-copy">Enter each person’s current amount. Their combined total is saved separately and does not change your monthly plan.</p>
+    <form method="post" action="{{ url_for('save_total_amount') }}" class="amount-dialog-form">
+      <div class="person-total-inputs">{% for person in spenders %}<label>{{ person }} (₹)<input class="saved-person-input" name="{{ spender_columns[person] }}" type="number" min="0" max="9999999999.99" step="0.01" value="{{ '%.2f'|format(saved_person_amounts[spender_columns[person]] / 100) }}" required></label>{% endfor %}</div>
+      <div class="total-amount-preview"><span>Combined total</span><strong id="saved-total-preview">{{ saved_total_amount|money }}</strong></div>
+      <div class="amount-dialog-actions"><button class="amount-dialog-cancel" type="button">Cancel</button><button class="button submit-button" type="submit">Save total amount <span>↗</span></button></div>
+    </form>
+  </section>
+</div>
+
+<section class="recurring-section" aria-label="Recurring monthly payments">
+  <article class="recurring-card">
+    <div class="recurring-heading"><div><div class="eyebrow">AUTOMATIC MONTHLY PAYMENTS</div><h2>Recurring autopay</h2><p>Record a regular bill automatically from the person you choose.</p></div><span class="recurring-icon">↻</span></div>
+    <form method="post" action="{{ url_for('create_recurring_payment') }}" class="recurring-form">
+      <label class="recurring-product">ITEM OR BILL<input name="product" type="text" maxlength="120" placeholder="e.g. Wifi Bill" required></label>
+      <label>AMOUNT (₹)<input name="amount" type="number" min="0" step="0.01" placeholder="0.00" required></label>
+      <label>CATEGORY<select name="category" required><option value="" disabled selected>Choose category</option>{% for category in categories %}<option value="{{ category }}">{{ category }}</option>{% endfor %}</select></label>
+      <label>DEDUCT FROM<select name="spent_by" required><option value="" disabled selected>Choose person</option>{% for person in spenders %}<option value="{{ person }}">{{ person }}</option>{% endfor %}</select></label>
+      <label>FIRST PAYMENT DATE<input name="start_date" type="date" min="{{ current_date }}" value="{{ current_date }}" required></label>
+      <p class="recurring-hint">Repeats monthly on this day. If a month is shorter, it runs on that month’s last day. Payments create normal expense records and reduce that person’s monthly balance.</p>
+      <button class="button submit-button recurring-submit" type="submit">Add recurring payment <span>↗</span></button>
+    </form>
+    <div class="recurring-list-heading"><strong>Saved autopays</strong><span>{{ recurring_payments|length }}</span></div>
+    {% if recurring_payments %}<div class="recurring-list">{% for payment in recurring_payments %}<div class="recurring-row"><div class="recurring-row-main"><strong>{{ payment.product }}</strong><span>{{ payment.amount_cents|money }} · {{ payment.category }} · Paid by {{ payment.spent_by }}</span><small>{% if payment.active %}Next due {{ payment.next_due_date }}{% else %}Paused · next due {{ payment.next_due_date }}{% endif %}</small></div><div class="recurring-actions"><form method="post" action="{{ url_for('toggle_recurring_payment', payment_id=payment.id) }}"><button class="recurring-toggle {% if not payment.active %}is-paused{% endif %}" type="submit">{{ 'Pause' if payment.active else 'Resume' }}</button></form><form method="post" action="{{ url_for('delete_recurring_payment', payment_id=payment.id) }}" onsubmit="return confirm('Delete this recurring autopay? Existing expense entries will stay in your ledger.')"><button class="recurring-delete" type="submit">Delete</button></form></div><details class="recurring-edit"><summary>Edit payment details</summary><form method="post" action="{{ url_for('edit_recurring_payment', payment_id=payment.id) }}" class="recurring-edit-form"><label>ITEM OR BILL<input name="product" type="text" maxlength="120" value="{{ payment.product }}" required></label><label>AMOUNT (₹)<input name="amount" type="number" min="0.01" step="0.01" value="{{ '%.2f'|format(payment.amount_cents / 100) }}" required></label><label>CATEGORY<select name="category" required>{% for category in categories %}<option value="{{ category }}" {% if category == payment.category %}selected{% endif %}>{{ category }}</option>{% endfor %}</select></label><label>DEDUCT FROM<select name="spent_by" required>{% for person in spenders %}<option value="{{ person }}" {% if person == payment.spent_by %}selected{% endif %}>{{ person }}</option>{% endfor %}</select></label><label>NEXT PAYMENT DATE<input name="next_due_date" type="date" min="{{ current_date }}" value="{{ payment.next_due_date if payment.next_due_date >= current_date else current_date }}" required></label><button class="recurring-save" type="submit">Save changes <span>↗</span></button></form></details></div>{% endfor %}</div>{% else %}<p class="recurring-empty">No recurring payments yet. Add a bill above to schedule its monthly deduction.</p>{% endif %}
+  </article>
 </section>
 
 <section class="download-tools" aria-label="Download ledger reports">
@@ -249,46 +304,61 @@
 
     const singleForm = document.querySelector(".single-budget-form");
     if (singleForm) {
-      const modes = [...singleForm.querySelectorAll('input[name="operation"]')];
       const hint = singleForm.querySelector(".single-amount-hint");
       const person = singleForm.querySelector('select[name="person"]');
+      const amount = singleForm.querySelector('input[name="amount"]');
       const button = singleForm.querySelector(".single-amount-submit");
-      const updateSingleMode = () => {
-        const adding = singleForm.querySelector('input[name="operation"]:checked').value === "add";
-        modes.forEach((input) => input.closest(".amount-mode-option").classList.toggle("selected", input.checked));
+      const updateSinglePerson = () => {
+        const selected = person.selectedOptions[0];
         const italicHint = document.createElement("em");
         const holderName = document.createElement("strong");
         holderName.textContent = person.value;
         italicHint.append(
-          document.createTextNode(adding ? "Enter money to add to " : "Enter the full monthly amount to replace "),
+          document.createTextNode("Enter the full monthly amount for "),
           holderName,
-          document.createTextNode(adding ? "’s current monthly amount." : "’s current amount."),
+          document.createTextNode("’s full plan for the month. This month’s expenses and savings target still apply."),
         );
         hint.replaceChildren(italicHint);
-        button.firstChild.textContent = adding ? `Add amount to ${person.value} ` : `Replace ${person.value}’s amount `;
+        amount.value = selected.dataset.current || "0";
+        button.firstChild.textContent = `Replace amount for ${person.value} `;
       };
-      modes.forEach((input) => input.addEventListener("change", updateSingleMode));
-      person.addEventListener("change", updateSingleMode);
-      updateSingleMode();
+      person.addEventListener("change", updateSinglePerson);
+      updateSinglePerson();
     }
 
-    const form = document.querySelector(".monthly-amount-form");
-    if (!form) return;
-    const modes = [...form.querySelectorAll('input[name="operation"]')];
-    const hint = form.querySelector(".amount-operation-hint");
-    const button = form.querySelector(".amount-submit");
-    const fields = [...form.querySelectorAll('.budget-input input[type="number"]')];
-    const updateMode = () => {
-      const adding = form.querySelector('input[name="operation"]:checked').value === "add";
-      modes.forEach((input) => input.closest(".amount-mode-option").classList.toggle("selected", input.checked));
-      fields.forEach((field) => { field.value = adding ? "0" : field.dataset.current; });
-      hint.textContent = adding
-        ? "Enter only the new money; it will be added to the current plan."
-        : "Enter the full monthly amount for each person; this replaces the current plan.";
-      button.firstChild.textContent = adding ? "Add to existing amounts " : "Replace monthly amounts ";
-    };
-    modes.forEach((input) => input.addEventListener("change", updateMode));
-    updateMode();
+    const totalModal = document.getElementById("total-amount-modal");
+    const totalOpen = document.getElementById("open-total-amount");
+    if (totalModal && totalOpen) {
+      const totalClose = totalModal.querySelector(".amount-modal-close");
+      const totalCancel = totalModal.querySelector(".amount-dialog-cancel");
+      const totalInputs = [...totalModal.querySelectorAll(".saved-person-input")];
+      const totalPreview = totalModal.querySelector("#saved-total-preview");
+      const updateTotalPreview = () => {
+        const total = totalInputs.reduce((sum, input) => sum + (Number(input.value) || 0), 0);
+        totalPreview.textContent = `₹${total.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      };
+      totalInputs.forEach((input) => input.addEventListener("input", updateTotalPreview));
+      const closeTotalModal = () => {
+        totalModal.hidden = true;
+        document.body.classList.remove("amount-modal-open");
+        totalOpen.focus();
+      };
+      totalOpen.addEventListener("click", () => {
+        totalModal.hidden = false;
+        document.body.classList.add("amount-modal-open");
+        updateTotalPreview();
+        totalInputs[0].focus();
+        totalInputs[0].select();
+      });
+      totalClose.addEventListener("click", closeTotalModal);
+      totalCancel.addEventListener("click", closeTotalModal);
+      totalModal.addEventListener("click", (event) => {
+        if (event.target === totalModal) closeTotalModal();
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && !totalModal.hidden) closeTotalModal();
+      });
+    }
   })();
 </script>
 {% endblock %}
